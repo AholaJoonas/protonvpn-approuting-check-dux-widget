@@ -15,6 +15,11 @@ Usage:
   vpn-routes.py restart --dry-run <key>
                                 show what a restart would stop and launch,
                                 without doing anything
+  vpn-routes.py restart-misrouted [--dry-run] [<key>...]
+                                restart every misrouted app (or only those of
+                                the given keys that are still misrouted), one
+                                at a time; prints a JSON line per app as it
+                                starts on it, then one with the outcome
 """
 
 import contextlib
@@ -346,12 +351,15 @@ def launch_commands(recipe, roots, cache):
     return cmds
 
 
-def restart(key, dry_run=False):
+def restart(key, dry_run=False, only_misrouted=False):
     cache = {}
     app = next((a for a in build_report(cache)["apps"] if a["key"] == key), None)
     if not app:
-        return {"ok": False, "message": "App not found any more (no live connections)."}
+        message = "App not found any more (no live connections)."
+        return {"ok": False, "skipped": True, "message": message}
     name = app["name"]
+    if only_misrouted and app["status"] == "ok":
+        return {"ok": False, "skipped": True, "message": "Already routed correctly."}
     recipe = load_recipe(app)
 
     if recipe.get("block_if") and any_cmdline_matches(recipe["block_if"]):
@@ -456,6 +464,41 @@ def restart(key, dry_run=False):
     return {"ok": True, "message": f"Restarted {name}.", "launch": launches}
 
 
+def restart_misrouted(keys=(), dry_run=False, progress=None):
+    """Restart misrouted apps one at a time; a failure doesn't stop the rest.
+
+    `progress` is called with (key, name) before each app. Every app is checked
+    again right before its turn, since the earlier restarts take a while."""
+    apps = build_report({})["apps"]
+    names = {a["key"]: a["name"] for a in apps}
+    keys = list(dict.fromkeys(keys)) or [a["key"] for a in apps if a["status"] != "ok"]
+
+    results = []
+    for key in keys:
+        name = names.get(key) or os.path.basename(key.rstrip("/"))
+        if progress:
+            progress(key, name)
+        try:
+            res = restart(key, dry_run=dry_run, only_misrouted=True)
+        except Exception as e:
+            res = {"ok": False, "message": f"Unexpected error: {e}"}
+        results.append({"key": key, "name": name, **res})
+
+    done = [r["name"] for r in results if r["ok"]]
+    skipped = [r for r in results if r.get("skipped")]
+    failed = [r for r in results if not r["ok"] and not r.get("skipped")]
+    details = [f"{r['name']}: {r['message']}" for r in failed + skipped]
+    if failed:
+        message = f"Couldn't restart {len(failed)} of {len(results)} app{'s' * (len(results) != 1)}"
+        if done:
+            details.append(("Would restart: " if dry_run else "Restarted: ") + ", ".join(done))
+    elif done:
+        message = f"{'Would restart' if dry_run else 'Restarted'} {', '.join(done)}."
+    else:
+        message = "No apps needed a restart."
+    return {"ok": not failed, "message": message, "details": "\n".join(details), "results": results}
+
+
 def main():
     args = sys.argv[1:]
     if args[:1] == ["restart"]:
@@ -464,6 +507,15 @@ def main():
         if len(keys) != 1:
             sys.exit("usage: vpn-routes.py restart [--dry-run] <key>")
         print(json.dumps(restart(keys[0], dry_run=dry_run), indent=2 if dry_run else None))
+    elif args[:1] == ["restart-misrouted"]:
+        dry_run = "--dry-run" in args
+        keys = [a for a in args[1:] if a != "--dry-run"]
+
+        def progress(key, name):
+            print(json.dumps({"restarting": key, "name": name}), flush=True)
+
+        res = restart_misrouted(keys, dry_run=dry_run, progress=None if dry_run else progress)
+        print(json.dumps(res, indent=2 if dry_run else None))
     else:
         print(json.dumps(build_report({})))
 

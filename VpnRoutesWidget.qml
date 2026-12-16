@@ -17,11 +17,14 @@ PluginComponent {
     property var report: null
     property string armedKey: ""        // first click arms, second click restarts
     property string restartingKey: ""
+    property var armedMisrouted: null   // keys "Restart all" was armed for, null when not armed
+    property bool restartingMisrouted: false
 
     readonly property string scriptPath: Qt.resolvedUrl("vpn-routes.py").toString().replace(/^file:\/\//, "")
     readonly property bool vpnUp: report?.vpn?.up ?? false
     readonly property int issues: report?.issues ?? 0
     readonly property int leaks: report?.leaks ?? 0
+    readonly property bool restartBusy: restartingKey !== "" || restartingMisrouted
 
     readonly property string pillIcon: !report ? "vpn_lock"
         : !vpnUp ? "vpn_key_off"
@@ -81,6 +84,35 @@ PluginComponent {
         }
     }
 
+    // Restarts several apps: one JSON line as it starts on each, then one with the outcome.
+    Process {
+        id: restartMisroutedProc
+        property var result: null
+        stdout: SplitParser {
+            onRead: line => {
+                try {
+                    const msg = JSON.parse(line);
+                    if (msg.restarting !== undefined)
+                        root.restartingKey = msg.restarting;
+                    else
+                        restartMisroutedProc.result = msg;
+                } catch (e) {
+                    console.warn("vpnRoutes: bad restart output:", e);
+                }
+            }
+        }
+        onExited: {
+            const res = result ?? { ok: false, message: "Couldn't restart the apps", details: "Restart helper gave no answer" };
+            if (res.ok)
+                ToastService.showInfo(res.message, res.details);
+            else
+                ToastService.showError(res.message, res.details);
+            root.restartingKey = "";
+            root.restartingMisrouted = false;
+            settleTimer.restart();
+        }
+    }
+
     // give a relaunched app a few seconds to open its connections before re-checking
     Timer {
         id: settleTimer
@@ -91,23 +123,51 @@ PluginComponent {
     Timer {
         id: disarmTimer
         interval: 4000
-        onTriggered: root.armedKey = ""
+        onTriggered: root.disarm()
+    }
+
+    function disarm() {
+        disarmTimer.stop();
+        root.armedKey = "";
+        root.armedMisrouted = null;
     }
 
     function restartClicked(a) {
-        if (root.restartingKey !== "")
+        if (root.restartBusy)
             return;
         if (root.armedKey !== a.key) {
+            root.disarm();
             root.armedKey = a.key;
             disarmTimer.restart();
             return;
         }
-        root.armedKey = "";
-        disarmTimer.stop();
+        root.disarm();
         root.restartingKey = a.key;
         restartProc.appName = a.name;
         restartProc.command = ["python3", root.scriptPath, "restart", a.key];
         restartProc.running = true;
+    }
+
+    // Restarts the apps that were misrouted when the button was armed, so one that
+    // shows up between the two clicks isn't restarted unannounced.
+    function restartMisroutedClicked() {
+        if (root.restartBusy)
+            return;
+        if (root.armedMisrouted === null) {
+            const keys = (root.report?.apps ?? []).filter(a => a.status !== "ok").map(a => a.key);
+            if (keys.length === 0)
+                return;
+            root.disarm();
+            root.armedMisrouted = keys;
+            disarmTimer.restart();
+            return;
+        }
+        const keys = root.armedMisrouted;
+        root.disarm();
+        root.restartingMisrouted = true;
+        restartMisroutedProc.result = null;
+        restartMisroutedProc.command = ["python3", root.scriptPath, "restart-misrouted", ...keys];
+        restartMisroutedProc.running = true;
     }
 
     Timer {
@@ -187,9 +247,83 @@ PluginComponent {
                 width: parent.width
                 implicitHeight: root.popoutHeight - pop.headerHeight - pop.detailsHeight - Theme.spacingXL
 
+                StyledRect {
+                    id: misroutedBar
+                    readonly property color accent: root.leaks > 0 ? Theme.error : Theme.warning
+                    visible: root.issues > 0 || root.restartingMisrouted
+                    anchors.top: parent.top
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    height: 40
+                    radius: Theme.cornerRadius
+                    color: Theme.cardSurface
+
+                    StyledText {
+                        anchors.left: parent.left
+                        anchors.leftMargin: Theme.spacingM
+                        anchors.right: restartAllBtn.left
+                        anchors.rightMargin: Theme.spacingS
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.restartingMisrouted ? "Restarting misrouted apps…"
+                            : root.issues + (root.issues === 1 ? " app is" : " apps are") + " routed wrong"
+                        font.pixelSize: Theme.fontSizeSmall
+                        font.weight: Font.Medium
+                        color: misroutedBar.accent
+                        elide: Text.ElideRight
+                    }
+
+                    StyledRect {
+                        id: restartAllBtn
+                        readonly property bool armed: root.armedMisrouted !== null
+                        anchors.right: parent.right
+                        anchors.rightMargin: Theme.spacingS
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: restartAllRow.implicitWidth + Theme.spacingS * 2
+                        height: 28
+                        radius: Theme.cornerRadius
+                        opacity: root.restartBusy && !root.restartingMisrouted ? 0.4 : 1
+                        color: armed ? misroutedBar.accent
+                             : restartAllMouse.containsMouse ? Theme.chipSurface : Theme.cardSurface
+                        border.width: 1
+                        border.color: armed ? "transparent" : Theme.surfaceTextAlpha
+
+                        Row {
+                            id: restartAllRow
+                            anchors.centerIn: parent
+                            spacing: Theme.spacingXS
+
+                            DIcon {
+                                name: root.restartingMisrouted ? "hourglass_top" : "restart_alt"
+                                size: Theme.iconSize - 6
+                                color: restartAllBtn.armed ? Theme.surface : Theme.surfaceText
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+
+                            StyledText {
+                                text: root.restartingMisrouted ? "Restarting…"
+                                    : restartAllBtn.armed ? "Restart " + root.armedMisrouted.length + ", sure?"
+                                    : "Restart all"
+                                font.pixelSize: Theme.fontSizeSmall
+                                font.weight: Font.Medium
+                                color: restartAllBtn.armed ? Theme.surface : Theme.surfaceText
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
+
+                        MouseArea {
+                            id: restartAllMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.restartMisroutedClicked()
+                        }
+                    }
+                }
+
                 Flickable {
                     id: flick
                     anchors.fill: parent
+                    anchors.topMargin: misroutedBar.visible ? misroutedBar.height + Theme.spacingS : 0
                     anchors.bottomMargin: footer.height + Theme.spacingS
                     contentHeight: list.implicitHeight
                     clip: true
@@ -268,7 +402,7 @@ PluginComponent {
                                     width: restartBtnRow.implicitWidth + Theme.spacingS * 2
                                     height: 28
                                     radius: Theme.cornerRadius
-                                    opacity: root.restartingKey !== "" && !busy ? 0.4 : 1
+                                    opacity: root.restartBusy && !busy ? 0.4 : 1
                                     color: armed ? root.rowColor(modelData)
                                          : restartMouse.containsMouse ? Theme.chipSurface : Theme.cardSurface
                                     border.width: 1

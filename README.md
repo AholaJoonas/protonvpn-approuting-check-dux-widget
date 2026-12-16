@@ -38,6 +38,8 @@ The bar icon shows the overall state:
 
 Click the icon to see each app with live internet connections and how it's routed. Misrouted apps get a ⟳ button: click once to arm it, then again to restart the app. A setting adds the button to every app.
 
+When any app is misrouted, a **Restart all** button appears above the list. It also takes two clicks, and then restarts the misrouted apps one at a time. Apps that can't be restarted (for example Steam while a game is running) are left alone, and a notification lists them at the end.
+
 ## How it works
 
 - **Routing check:** `vpn-routes.py` reads established sockets with `ss`. A socket's source address shows the route the kernel actually chose: the tunnel IP on `proton0` means VPN, the LAN IP means direct. The script compares that with `~/.config/Proton/VPN/settings.json`.
@@ -73,6 +75,7 @@ The Proton GUI resolves symlinks when you pick an app, so edit `settings.json` d
 ```sh
 python3 vpn-routes.py | jq                          # the widget's data in a terminal
 python3 vpn-routes.py restart --dry-run <key>       # what a restart would stop and launch; does nothing
+python3 vpn-routes.py restart-misrouted --dry-run   # the same for "Restart all"
 dms ipc call plugins reload vpnRoutes               # reload after editing
 ```
 

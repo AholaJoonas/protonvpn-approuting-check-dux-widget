@@ -288,10 +288,89 @@ class RestartTest(unittest.TestCase):
         self.assertIn("protonvpn-app", res["message"])
         self.kill.assert_not_called()
 
+    def test_only_misrouted_leaves_ok_app_alone(self):
+        the_app = {**app([100]), "status": "ok"}
+        res = self.run_restart({100: proc("/usr/bin/foo")}, the_app, only_misrouted=True)
+        self.assertTrue(res["skipped"])
+        self.kill.assert_not_called()
+        self.popen.assert_not_called()
+
     def test_unknown_key(self):
         with mock.patch.object(vr, "build_report", return_value={"apps": []}):
             self.assertFalse(vr.restart("nope")["ok"])
         self.kill.assert_not_called()
+
+
+class RestartMisroutedTest(unittest.TestCase):
+    """Which apps restart_misrouted() restarts, and how it sums up the outcome."""
+
+    APPS = [
+        {"key": "curl", "name": "Curl", "status": "leak"},
+        {"key": "/usr/lib/firefox/", "name": "Firefox", "status": "restart"},
+        {"key": "vivaldi-bin", "name": "Vivaldi", "status": "ok"},
+    ]
+
+    def run_all(self, outcomes=None, keys=(), **kw):
+        """Run with restart() replaced; outcomes maps a key to its result or exception."""
+        outcomes = outcomes or {}
+
+        def fake_restart(key, **_):
+            res = outcomes.get(key, {"ok": True, "message": "Restarted."})
+            if isinstance(res, Exception):
+                raise res
+            return res
+
+        with (
+            mock.patch.object(vr, "build_report", return_value={"apps": self.APPS}),
+            mock.patch.object(vr, "restart", side_effect=fake_restart) as self.restart,
+        ):
+            return vr.restart_misrouted(keys, **kw)
+
+    def restarted_keys(self):
+        return [c.args[0] for c in self.restart.call_args_list]
+
+    def test_only_misrouted_apps_are_restarted(self):
+        seen = []
+        res = self.run_all(progress=lambda key, name: seen.append((key, name)))
+        self.assertEqual(self.restarted_keys(), ["curl", "/usr/lib/firefox/"])
+        self.assertEqual(seen, [("curl", "Curl"), ("/usr/lib/firefox/", "Firefox")])
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["message"], "Restarted Curl, Firefox.")
+        self.assertEqual(res["details"], "")
+
+    def test_given_keys_limit_what_is_restarted(self):
+        self.run_all(keys=["curl"])
+        self.assertEqual(self.restarted_keys(), ["curl"])
+
+    def test_failure_does_not_stop_the_rest(self):
+        for failure in ({"ok": False, "message": "Busy."}, PermissionError("Busy.")):
+            with self.subTest(failure=failure):
+                res = self.run_all({"curl": failure})
+                self.assertEqual(self.restarted_keys(), ["curl", "/usr/lib/firefox/"])
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["message"], "Couldn't restart 1 of 2 apps")
+                self.assertIn("Busy.", res["details"])
+                self.assertIn("Restarted: Firefox", res["details"])
+
+    def test_skipped_app_is_not_a_failure(self):
+        res = self.run_all({"curl": {"ok": False, "skipped": True, "message": "Already routed correctly."}})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["message"], "Restarted Firefox.")
+        self.assertEqual(res["details"], "Curl: Already routed correctly.")
+
+    def test_dry_run_is_passed_on(self):
+        res = self.run_all(dry_run=True)
+        self.assertTrue(all(c.kwargs["dry_run"] for c in self.restart.call_args_list))
+        self.assertTrue(res["message"].startswith("Would restart"))
+
+    def test_nothing_misrouted(self):
+        with (
+            mock.patch.object(vr, "build_report", return_value={"apps": self.APPS[2:]}),
+            mock.patch.object(vr, "restart") as restart,
+        ):
+            res = vr.restart_misrouted()
+        restart.assert_not_called()
+        self.assertTrue(res["ok"])
 
 
 class AnyCmdlineMatchesTest(unittest.TestCase):
